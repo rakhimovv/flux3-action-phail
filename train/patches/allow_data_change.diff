@@ -1,0 +1,20 @@
+--- a/src/flux_action/training/trainer.py	2026-11-13 01:28:59.992875653 +0300
++++ b/src/flux_action/training/trainer.py	2026-11-13 01:29:00.012875552 +0300
+@@ -155,6 +155,8 @@
+     allow_global_batch_change: bool = False
+     # A resumed run must carry the checkpoint's run seed unless explicitly allowed (branching a new run).
+     allow_seed_change: bool = False
++    # A resumed run must train on the checkpoint's data contract unless explicitly allowed (adding data mid-run).
++    allow_data_change: bool = False
+     max_epochs: int | None = None
+ 
+     def __post_init__(self):
+@@ -461,7 +463,7 @@
+         )
+         changed = [name for name in fields if saved[name] != current[name]]
+         extra = json.loads((path / "state.json").read_text()).get("extra", {})
+-        if extra.get("data_contract", self._data_contract()) != self._data_contract():
++        if extra.get("data_contract", self._data_contract()) != self._data_contract() and not self.config.allow_data_change:
+             changed.append("dataset/index")
+         previous = extra.get("train_config", {})
+         for name in ("dataset", "frame_hw", "decoder"):

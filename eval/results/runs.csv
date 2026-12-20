@@ -1,0 +1,35 @@
+run,version,leaderboard_score
+1,eight frames,0.4853
+2,eight frames,0.4437
+3,eight frames,0.5460
+4,"eight frames, reopen at 0.15",0.4131
+5a,eight frames,0.4825
+5b,"eight frames, reopen at 0.15",0.4262
+6a,"eight frames, reopen at 0.15",0.5171
+6b,eight frames,0.4262
+6c,eight frames,0.5107
+7a,eight frames,0.4702
+7b,"eight frames, reopen at 0.15",0.4428
+7c,"eight frames, reopen at 0.15",0.4944
+8a,"eight frames, reopen at 0.15",0.4837
+8b,eight frames,0.4405
+8c,eight frames,0.4940
+8d,original (four spaced frames),0.5301
+9a,original (four spaced frames),0.5282
+9c,eight frames,0.4040
+10a,original (four spaced frames),0.5123
+10b,original (four spaced frames),0.5028
+10c,300-step model,0.5417
+10d,300-step model,0.5103
+11a,original (four spaced frames),0.5170
+11b,900-step model,0.4805
+11c,900-step model,0.5043
+11d,900-step model,0.5317
+12a,300-step model,0.5294
+12b,300-step model,0.5500
+12c,300-step model,0.5300
+12d,300-step model,0.5055
+13a,original (four spaced frames),0.4712
+13b,300-step model,0.5008
+13c,300-step model,0.5325
+13d,300-step model,0.5444

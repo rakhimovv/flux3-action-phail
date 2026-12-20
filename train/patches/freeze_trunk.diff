@@ -1,0 +1,83 @@
+diff --git a/src/flux_action/policy.py b/src/flux_action/policy.py
+index a7fbe7b..63e1eca 100644
+--- a/src/flux_action/policy.py
++++ b/src/flux_action/policy.py
+@@ -358,6 +358,19 @@ class FluxActionPolicy(nn.Module):
+                     names.append(f"dit.final_layer.{mode}.{name}")
+         return names
+ 
++    def freeze_trunk(self) -> list[str]:
++        """Freeze every parameter except the embodiment heads and ``dit.time_in``; returns the names frozen here.
++
++        ``get_optim_params()`` then returns the time embedding as the trunk group, then the heads, so the LR lambdas keep their order.
++        """
++        keep = tuple(f"dit.{n}." for n in fresh_module_names(self.modality)) + ("dit.time_in.",)
++        names = []
++        for name, param in self.named_parameters():
++            if param.requires_grad and not name.startswith(keep):
++                param.requires_grad_(False)
++                names.append(name)
++        return names
++
+     def get_optim_params(self) -> list[dict[str, Any]]:
+         """Two groups: the trunk and the fresh embodiment heads at their own rate."""
+         head_prefixes = tuple(f"dit.{n}." for n in fresh_module_names(self.modality))
+diff --git a/src/flux_action/training/trainer.py b/src/flux_action/training/trainer.py
+index fe829e8..a3373f7 100644
+--- a/src/flux_action/training/trainer.py
++++ b/src/flux_action/training/trainer.py
+@@ -136,6 +136,9 @@ class TrainConfig:
+     ema_sigma_rels: tuple[float, ...] = DROID_POWER_EMA_SIGMA_RELS
+     # Content streams of the trunk that receive no loss here and are not shipped: frozen, not trained.
+     frozen_streams: tuple[str, ...] = ("image", "image_cond", "audio", "audio_cond")
++    # Train only the action heads and the time embedding. The rest of the model gets requires_grad=False before the
++    # optimizer, sharding and the power EMAs are built, so it holds no weight gradients, optimizer state or EMA copy.
++    freeze_trunk: bool = False
+     checkpoint_every: int = 1000
+     # Retention: keep the newest ``keep_checkpoints`` complete checkpoints plus every ``keep_every``-th
+     # step (None keeps everything, as the source run did). A checkpoint is 4x the fp32 model size.
+@@ -252,6 +255,8 @@ class Trainer:
+                 self.policy_factory(policy_config) if self.policy_factory else _default_policy(policy_config)
+             )
+         frozen = policy.freeze_streams(cfg.frozen_streams) + policy.freeze_conditioning_heads()
++        if cfg.freeze_trunk:
++            frozen += policy.freeze_trunk()
+         self._log_line(
+             {
+                 "event": "frozen",
+diff --git a/tests/training/test_trainer.py b/tests/training/test_trainer.py
+index 8d39765..3c61c02 100644
+--- a/tests/training/test_trainer.py
++++ b/tests/training/test_trainer.py
+@@ -24,8 +24,10 @@ from conftest import TINY_DIT, FakeVideoVAE
+ from synthetic_droid import FRAME_HW, build_compact_dataset
+ 
+ from flux_action.data.droid.index import ROWS_FILENAME, build_manifest, build_rows, write_manifest
++from flux_action.models.wiring import fresh_module_names
+ from flux_action.models.text_encoder import MockTextEncoder
+ from flux_action.policy import FluxActionPolicy
++from flux_action.training.distributed import clean_name
+ from flux_action.training.checkpoint import export_policy, latest_checkpoint
+ from flux_action.training.trainer import TrainConfig, Trainer
+ 
+@@ -293,3 +295,20 @@ def test_resume_preserves_explicit_full_stream_architecture(indexed, tmp_path):
+             make_config(indexed, output, policy={**TINY_POLICY, "content_streams": ("video", "video_cond")}),
+             policy_factory=tiny_policy,
+         ).build()
++
++
++def test_freeze_trunk_trains_only_heads_and_time_embedding(indexed, tmp_path):
++    trainer = Trainer(
++        make_config(indexed, tmp_path / "out", steps=4, checkpoint_every=2, freeze_trunk=True),
++        policy_factory=tiny_policy,
++    ).build()
++    kept = (*(f"dit.{n}." for n in fresh_module_names(trainer.policy.modality)), "dit.time_in.")
++    trainable = [n for n, p in trainer.policy.named_parameters() if p.requires_grad]
++    assert trainable and all(n.startswith(kept) for n in trainable)
++    assert {n for ema in trainer.emas.values() for n in ema.names} == {clean_name(n) for n in trainable}
++    frozen = {n: p.detach().clone() for n, p in trainer.policy.named_parameters() if not p.requires_grad}
++    trainer.run()
++    assert [step for step, *_ in losses(tmp_path / "out")] == [1, 2, 3, 4]
++    assert all(torch.equal(frozen[n], p) for n, p in trainer.policy.named_parameters() if n in frozen)
++    resumed = make_config(indexed, tmp_path / "out", steps=5, checkpoint_every=2, freeze_trunk=True)
++    assert Trainer(resumed, policy_factory=tiny_policy).run()["step"] == 5

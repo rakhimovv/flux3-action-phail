@@ -1,0 +1,20 @@
+--- a/src/flux_action/training/trainer.py
++++ b/src/flux_action/training/trainer.py
+@@ -151,6 +151,8 @@
+     keep_every: int | None = 5000
+     log_every: int = 10
+     resume: str = "auto"  # auto | none | path of a step directory
++    # A resumed run must keep the checkpoint's per-channel action loss weights unless explicitly allowed (a re-weighted continuation).
++    allow_loss_change: bool = False
+     # A resumed run must keep windows_per_rank x ranks x grad_accumulation unless explicitly allowed.
+     allow_global_batch_change: bool = False
+     # A resumed run must carry the checkpoint's run seed unless explicitly allowed (branching a new run).
+@@ -467,6 +469,8 @@
+         for name in ("dataset", "frame_hw", "decoder"):
+             if name in previous and previous[name] != json.loads(json.dumps(self.config.to_dict()[name])):
+                 changed.append(name)
++        if self.config.allow_loss_change and "action_channel_weights" in changed:
++            changed.remove("action_channel_weights")
+         if changed:
+             raise ValueError(
+                 f"resume changes the saved policy/data contract: {', '.join(changed)}; "

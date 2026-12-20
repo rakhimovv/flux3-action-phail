@@ -1,0 +1,551 @@
+diff --git a/src/flux_action/config.py b/src/flux_action/config.py
+index 3464f8c..6e2b57d 100644
+--- a/src/flux_action/config.py
++++ b/src/flux_action/config.py
+@@ -123,6 +123,12 @@ class PolicyConfig:
+     action_channel_weights: list[float] | None = None
+     action_loss_weight: float = 50.0
+     video_loss_weight: float = 1.0
++    # Heads-only finetune of a step-distilled package that is served with one sampler step: every training
++    # sample is the pure-noise input at the model timestep that sampler queries (see ``one_step_timestep``).
++    train_timestep_fixed: bool = False
++    # Weight of the MSE between the action output head and a frozen copy of it taken at the start of the run,
++    # both applied to the same head inputs (0 = off; needs the action output head as the only trained module).
++    anchor_weight: float = 0.0
+     # The winning GB200 run blanked the caption of 10% of the windows in its DROID loader (a hardcoded
+     # CFG_DROPOUT_RATE = 0.1, empty string through the same chat template); its P_UC_ACTION_PREDICTION = 0.0
+     # only switched off a second, packer-level dropout on top of that. Verified 2026-09-13.
+@@ -256,6 +262,22 @@ class PolicyConfig:
+         for key, probability in self.camera_dropout.items():
+             assert key in self.camera_keys, "unknown dropout camera"
+             assert 0 <= probability <= 1, "invalid camera dropout"
++        if not (math.isfinite(self.anchor_weight) and self.anchor_weight >= 0):
++            raise ValueError("anchor_weight must be finite and nonnegative")
++        if self.train_timestep_fixed:
++            self.one_step_timestep()
++
++    def one_step_timestep(self) -> float:
++        """Model timestep the one-step cosmos_unipc sampler queries (``tick / 1000``, as ``_sample`` passes it)."""
++        if self.sampler != "cosmos_unipc" or self.num_inference_steps != 1 or self.sampler_shift is None:
++            raise ValueError(
++                "train_timestep_fixed needs sampler=cosmos_unipc, num_inference_steps=1 and sampler_shift "
++                f"(got {self.sampler!r}, {self.num_inference_steps!r}, {self.sampler_shift!r})"
++            )
++        from .inference.sampling import cosmos_unipc_schedule
++
++        _, ticks = cosmos_unipc_schedule(1, self.sampler_shift)
++        return float(ticks[0]) / 1000.0
+ 
+     def validate_inference(self):
+         """Inference uses the checkpoint's sampler settings, without training augmentation."""
+diff --git a/src/flux_action/policy.py b/src/flux_action/policy.py
+index 63e1eca..01bfe1b 100644
+--- a/src/flux_action/policy.py
++++ b/src/flux_action/policy.py
+@@ -19,6 +19,7 @@ training, EMA and training-state resume are not implemented here.
+ 
+ from __future__ import annotations
+ 
++import copy
+ import json
+ from collections import deque
+ from collections.abc import Iterator
+@@ -40,6 +41,7 @@ from .models.text_encoder import VEC_DIM, text_contexts
+ from .models.transformer import JointSingleSeq, JointSingleSeqParams
+ from .models.wiring import (
+     action_dit_params,
++    HEAD_KINDS,
+     build_action_dit,
+     fresh_module_names,
+     restrict_content_streams,
+@@ -165,6 +167,41 @@ class PreparedWindows:
+             yield self.action_mask
+ 
+ 
++class _Anchor:
++    """Frozen start-of-run copy of the action output head (the teacher of ``anchor_weight``), kept out of the module tree.
++
++    The master copy is held at its stored dtype on the CPU; ``capture_hook`` (a forward hook on the live head) runs a
++    copy cast to the dtype and device of the live head's input, which is what the live head computes in (the
++    sharded DiT hands it compute-dtype activations, the unsharded one runs under autocast).
++    """
++
++    def __init__(self, head: nn.Module):
++        self.master = copy.deepcopy(head).to("cpu").requires_grad_(False).eval()
++        self.copies: dict[tuple[torch.device, torch.dtype], nn.Module] = {}
++        self.enabled = False
++        self.target: Tensor | None = None
++
++    def capture_hook(self, module: nn.Module, args: tuple, output: Tensor) -> None:
++        if not self.enabled:
++            return
++        x = args[0]
++        key = (x.device, x.dtype)
++        if key not in self.copies:
++            self.copies[key] = copy.deepcopy(self.master).to(device=x.device, dtype=x.dtype)
++        with torch.no_grad():
++            self.target = self.copies[key](*(a.detach() for a in args))
++
++    def mse(self, pred: Tensor, mask: Tensor | None) -> Tensor:
++        """Per-token MSE to the teacher over the trained action dims (same masking as ``packing.flow_loss``), averaged over tokens."""
++        if self.target is None:
++            raise RuntimeError("the action head did not run: no teacher output to anchor to")
++        sq = (pred.float() - self.target.float()) ** 2  # (1, n*K, D)
++        if mask is None:
++            return sq.mean(-1).mean()
++        m = mask.float().repeat_interleave(sq.shape[1] // mask.shape[0], dim=0).reshape(sq.shape)
++        return ((sq * m).sum(-1) / m.sum(-1).clamp_min(1.0)).mean()
++
++
+ class FluxActionPolicy(nn.Module):
+     def __init__(
+         self,
+@@ -212,6 +249,7 @@ class FluxActionPolicy(nn.Module):
+             text_encoder = load_text_encoder(config.text_encoder_id, compile_model=config.compile_model)
+         self.frozen = FrozenComponents(video_vae, text_encoder)
+         self._ctx_cache = {}
++        self._anchor: _Anchor | None = None
+         self._offload_text_encoder = False
+         self.serving_setup = None
+         self._inference_prepared = False
+@@ -358,12 +396,15 @@ class FluxActionPolicy(nn.Module):
+                     names.append(f"dit.final_layer.{mode}.{name}")
+         return names
+ 
+-    def freeze_trunk(self) -> list[str]:
+-        """Freeze every parameter except the embodiment heads and ``dit.time_in``; returns the names frozen here.
++    def freeze_trunk(self, heads: tuple[str, ...] = HEAD_KINDS, time_in: bool = True) -> list[str]:
++        """Freeze every parameter except the embodiment heads of the kinds ``heads`` and (``time_in``) ``dit.time_in``;
++        returns the names frozen here. ``heads=("final_layer",)`` leaves only the output heads trainable.
+ 
+-        ``get_optim_params()`` then returns the time embedding as the trunk group, then the heads, so the LR lambdas keep their order.
++        ``get_optim_params()`` then returns the time embedding as the trunk group (empty without it), then the heads, so the LR lambdas keep their order.
+         """
+-        keep = tuple(f"dit.{n}." for n in fresh_module_names(self.modality)) + ("dit.time_in.",)
++        keep = tuple(f"dit.{n}." for n in fresh_module_names(self.modality) if n.split(".")[0] in heads)
++        if time_in:
++            keep += ("dit.time_in.",)
+         names = []
+         for name, param in self.named_parameters():
+             if param.requires_grad and not name.startswith(keep):
+@@ -371,15 +412,39 @@ class FluxActionPolicy(nn.Module):
+                 names.append(name)
+         return names
+ 
+-    def get_optim_params(self) -> list[dict[str, Any]]:
+-        """Two groups: the trunk and the fresh embodiment heads at their own rate."""
++    def snapshot_anchor(self) -> None:
++        """Freeze a copy of the action output head as the teacher of the ``anchor_weight`` loss.
++
++        Call before the optimizer, the sharding and the EMAs exist. The copy lives outside the module tree (not in
++        ``parameters()``, ``state_dict()``, the EMAs, checkpoints or exports); a forward hook on the live head
++        applies it to the very inputs the live head receives, so no second backbone pass is needed and it works
++        whether or not the DiT is sharded.
++        """
++        head = self.dit.final_layer[self.modality]
++        self._anchor = _Anchor(head)
++        head.register_forward_hook(self._anchor.capture_hook)
++
++    def _optim_split(self) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+         head_prefixes = tuple(f"dit.{n}." for n in fresh_module_names(self.modality))
+         trunk, heads = [], []
+         for name, p in self.named_parameters():
+-            if not p.requires_grad:
+-                continue
+-            (heads if name.startswith(head_prefixes) else trunk).append(p)
+-        groups: list[dict[str, Any]] = [{"params": trunk, "lr": self.config.optimizer_lr}]
++            if p.requires_grad:
++                (heads if name.startswith(head_prefixes) else trunk).append(p)
++        return trunk, heads
++
++    def optim_group_kinds(self) -> tuple[str, ...]:
++        """Kinds of the groups ``get_optim_params()`` returns, in order: ``trunk`` (when it has trainable parameters)
++        then ``heads``. A heads-only finetune has no trunk group: an empty group does not survive an optimizer
++        state round trip."""
++        trunk, heads = self._optim_split()
++        return (("trunk",) if trunk or not heads else ()) + (("heads",) if heads else ())
++
++    def get_optim_params(self) -> list[dict[str, Any]]:
++        """Two groups: the trunk and the fresh embodiment heads at their own rate (no empty trunk group)."""
++        trunk, heads = self._optim_split()
++        groups: list[dict[str, Any]] = []
++        if trunk or not heads:
++            groups.append({"params": trunk, "lr": self.config.optimizer_lr})
+         if heads:
+             groups.append(
+                 {"params": heads, "lr": self.config.optimizer_lr * self.config.optimizer_lr_heads_multiplier}
+@@ -672,9 +737,12 @@ class FluxActionPolicy(nn.Module):
+                 self.modality,
+                 scale=cfg.action_scale,
+             )
+-        timesteps = packing.sample_timesteps(n, None, cfg.train_timestep_width, cfg.train_timestep_shift)
++        if cfg.train_timestep_fixed:
++            timesteps = torch.ones(n)
++        else:
++            timesteps = packing.sample_timesteps(n, None, cfg.train_timestep_width, cfg.train_timestep_shift)
+         action_timesteps = timesteps
+-        if cfg.separate_timesteps:
++        if cfg.separate_timesteps and not cfg.train_timestep_fixed:
+             timesteps = torch.sigmoid(torch.randn(n) * cfg.video_logit_std + cfg.video_logit_mean)
+         kwargs, targets, _ = packing.build_forward_kwargs(
+             video,
+@@ -689,8 +757,24 @@ class FluxActionPolicy(nn.Module):
+         # sequence whose attention stays within each window (``seqlens``), so captions of different
+         # lengths need no padding, the matmuls run over the whole micro-batch, and every rank issues one
+         # set of FSDP collectives per micro-step whatever its windows contain.
++        if cfg.train_timestep_fixed:
++            # the sampler feeds pure noise (x_t = noise: add_noise rounds t > 1 - 2^-9 to exactly 1) and queries the
++            # model at tick / 1000, a value the bf16 rounding of ``add_noise`` would have turned into 1.0
++            fixed = cfg.one_step_timestep()
++            for key in ("x_video_timesteps", f"x_{self.modality}_timesteps"):
++                kwargs[key] = torch.full_like(kwargs[key], fixed)
+         packed, seqlens = packing.pack_windows(kwargs, prepared.ctxs, VEC_DIM)
+-        pred = self.dit(**self._cast_inputs(packed), seqlens=seqlens)
++        anchor = self._anchor if cfg.anchor_weight > 0 else None
++        if cfg.anchor_weight > 0 and anchor is None:
++            raise RuntimeError("anchor_weight > 0 needs snapshot_anchor() before training")
++        if anchor is not None:
++            anchor.target = None
++            anchor.enabled = True
++        try:
++            pred = self.dit(**self._cast_inputs(packed), seqlens=seqlens)
++        finally:
++            if anchor is not None:
++                anchor.enabled = False
+         losses = packing.flow_loss(
+             pred,
+             packing.flatten_windows(targets),
+@@ -703,11 +787,13 @@ class FluxActionPolicy(nn.Module):
+         )
+         # the MSEs stay on the device (detached): a float() here would wait for the forward and delay
+         # the launch of the next micro-batch's encoders
+-        return losses["loss"], {
+-            "video_mse": losses["video_mse"],
+-            "action_mse": losses["action_mse"],
+-            "n_valid_windows": n,
+-        }
++        info = {"video_mse": losses["video_mse"], "action_mse": losses["action_mse"], "n_valid_windows": n}
++        loss = losses["loss"]
++        if anchor is not None:
++            anchor_mse = anchor.mse(pred[f"x_{self.modality}"], prepared.action_mask)
++            loss = loss + cfg.anchor_weight * anchor_mse
++            info["anchor_mse"] = anchor_mse.detach()
++        return loss, info
+ 
+     @staticmethod
+     def _drop_cameras(cams: Tensor, dropped: list[int]) -> Tensor:
+diff --git a/src/flux_action/training/trainer.py b/src/flux_action/training/trainer.py
+index a3373f7..a877217 100644
+--- a/src/flux_action/training/trainer.py
++++ b/src/flux_action/training/trainer.py
+@@ -49,6 +49,7 @@ from torch import nn
+ from ..config import PolicyConfig
+ from ..data.droid.index import ROWS_FILENAME
+ from ..data.lerobot import index as lerobot_index
++from ..models.wiring import HEAD_KINDS
+ from .checkpoint import (
+     TrainState,
+     ema_folder,
+@@ -139,6 +140,10 @@ class TrainConfig:
+     # Train only the action heads and the time embedding. The rest of the model gets requires_grad=False before the
+     # optimizer, sharding and the power EMAs are built, so it holds no weight gradients, optimizer state or EMA copy.
+     freeze_trunk: bool = False
++    # With freeze_trunk: which head kinds ("emb_in", "final_layer") and whether ``dit.time_in`` stay trainable.
++    # ("final_layer",) with train_time_in=False trains only the output heads.
++    trainable_heads: tuple[str, ...] = HEAD_KINDS
++    train_time_in: bool = True
+     checkpoint_every: int = 1000
+     # Retention: keep the newest ``keep_checkpoints`` complete checkpoints plus every ``keep_every``-th
+     # step (None keeps everything, as the source run did). A checkpoint is 4x the fp32 model size.
+@@ -157,6 +162,11 @@ class TrainConfig:
+         self.betas = tuple(self.betas)
+         self.ema_sigma_rels = tuple(self.ema_sigma_rels)
+         self.frozen_streams = tuple(self.frozen_streams)
++        self.trainable_heads = tuple(self.trainable_heads)
++        if not set(self.trainable_heads) <= set(HEAD_KINDS):
++            raise ValueError(f"trainable_heads must be a subset of {HEAD_KINDS}, got {self.trainable_heads}")
++        if not self.freeze_trunk and (self.trainable_heads != HEAD_KINDS or not self.train_time_in):
++            raise ValueError("trainable_heads and train_time_in apply only with freeze_trunk")
+         if self.steps < 1 or self.windows_per_rank < 1 or self.grad_accumulation < 1 or self.num_workers < 1:
+             raise ValueError("steps, windows_per_rank, grad_accumulation and num_workers must be positive")
+         if self.cooldown_start is not None and self.cooldown_start + self.cooldown_steps < self.steps:
+@@ -256,7 +266,13 @@ class Trainer:
+             )
+         frozen = policy.freeze_streams(cfg.frozen_streams) + policy.freeze_conditioning_heads()
+         if cfg.freeze_trunk:
+-            frozen += policy.freeze_trunk()
++            frozen += policy.freeze_trunk(cfg.trainable_heads, cfg.train_time_in)
++        if policy.config.anchor_weight > 0:
++            head = f"dit.final_layer.{policy.modality}."
++            trainable = {n for n, p in policy.named_parameters() if p.requires_grad}
++            if not trainable or any(not n.startswith(head) for n in trainable):
++                raise ValueError(f"anchor_weight > 0 needs {head}* as the only trainable parameters")
++            policy.snapshot_anchor()
+         self._log_line(
+             {
+                 "event": "frozen",
+@@ -286,6 +302,7 @@ class Trainer:
+         policy.set_compute_dtype(self.compute_dtype if self.compute_dtype != self.param_dtype else None)
+         policy.train()
+         self.policy = policy
++        self.group_kinds = policy.optim_group_kinds()
+         self.optimizer = torch.optim.AdamW(
+             policy.get_optim_params(),
+             betas=cfg.betas,
+@@ -295,13 +312,20 @@ class Trainer:
+         )
+         self.scheduler = build_lr_scheduler(
+             self.optimizer,
+-            droid_lr_lambdas(
+-                cooldown_start=cfg.cooldown_start,
+-                cooldown_steps=cfg.cooldown_steps,
+-                frozen_steps=cfg.frozen_steps,
+-                trunk_warmup_steps=cfg.trunk_warmup_steps,
+-                heads_warmup_steps=cfg.heads_warmup_steps,
+-            ),
++            [
++                factor
++                for kind, factor in zip(
++                    ("trunk", "heads"),
++                    droid_lr_lambdas(
++                        cooldown_start=cfg.cooldown_start,
++                        cooldown_steps=cfg.cooldown_steps,
++                        frozen_steps=cfg.frozen_steps,
++                        trunk_warmup_steps=cfg.trunk_warmup_steps,
++                        heads_warmup_steps=cfg.heads_warmup_steps,
++                    ),
++                )
++                if kind in self.group_kinds
++            ],
+         )
+         self.emas = {ema_folder(s): PowerEMA.from_module(policy, s) for s in cfg.ema_sigma_rels}
+         self.state = TrainState(run_seed=cfg.seed, world_size=self.world_size)
+@@ -432,6 +456,8 @@ class Trainer:
+             "video_loss_weight",
+             "train_timestep_width",
+             "train_timestep_shift",
++            "train_timestep_fixed",
++            "anchor_weight",
+         )
+         changed = [name for name in fields if saved[name] != current[name]]
+         extra = json.loads((path / "state.json").read_text()).get("extra", {})
+@@ -623,7 +649,8 @@ class Trainer:
+             torch.cuda.reset_peak_memory_stats(self.device)
+         accum = len(micro)
+         # FP64 matches the previous Python-float accumulation without per-microbatch host waits.
+-        metrics = torch.zeros(3, device=self.device, dtype=torch.float64)
++        anchored = self.policy.config.anchor_weight > 0
++        metrics = torch.zeros(4 if anchored else 3, device=self.device, dtype=torch.float64)
+         windows = 0
+         autocast = torch.autocast(
+             self.device.type,
+@@ -649,6 +676,11 @@ class Trainer:
+                         loss.detach().double(),
+                         torch.as_tensor(info["video_mse"], device=self.device, dtype=torch.float64),
+                         torch.as_tensor(info["action_mse"], device=self.device, dtype=torch.float64),
++                        *(
++                            [torch.as_tensor(info["anchor_mse"], device=self.device, dtype=torch.float64)]
++                            if anchored
++                            else []
++                        ),
+                     ]
+                 )
+                 / accum
+@@ -660,7 +692,7 @@ class Trainer:
+             self._check_gradients()
+         # Abort on all ranks before anything is mutated: a non-finite update would poison the parameters,
+         # the optimizer moments and both EMAs, then be written as a complete checkpoint.
+-        loss_mean, video, action = all_reduce_means(metrics)
++        loss_mean, video, action, *anchor = all_reduce_means(metrics)
+         replicas = self.world_size // (self.config.shard_size or self.world_size) if self.sharded else 1
+         grad_norm = global_grad_norm(self.policy, self.device, replicas)
+         if not (math.isfinite(loss_mean) and math.isfinite(grad_norm)):
+@@ -690,11 +722,12 @@ class Trainer:
+             "loss": loss_mean,
+             "video_mse": video,
+             "action_mse": action,
++            **({"anchor_mse": anchor[0]} if anchor else {}),
+             "grad_norm": grad_norm,
+             **clipped,
+             "windows": windows * self.world_size,
+-            "lr_trunk": consumed[0],
+-            "lr_heads": consumed[1] if len(consumed) > 1 else None,
++            "lr_trunk": consumed[0] if "trunk" in self.group_kinds else None,
++            "lr_heads": consumed[self.group_kinds.index("heads")] if "heads" in self.group_kinds else None,
+             **{f"beta_{name}": beta for name, beta in betas.items()},
+             "step_time": time.perf_counter() - started,
+             **peak,
+diff --git a/tests/training/test_trainer.py b/tests/training/test_trainer.py
+index 3c61c02..fba9e7d 100644
+--- a/tests/training/test_trainer.py
++++ b/tests/training/test_trainer.py
+@@ -312,3 +312,169 @@ def test_freeze_trunk_trains_only_heads_and_time_embedding(indexed, tmp_path):
+     assert all(torch.equal(frozen[n], p) for n, p in trainer.policy.named_parameters() if n in frozen)
+     resumed = make_config(indexed, tmp_path / "out", steps=5, checkpoint_every=2, freeze_trunk=True)
+     assert Trainer(resumed, policy_factory=tiny_policy).run()["step"] == 5
++
++
++ONE_STEP = dict(sampler="cosmos_unipc", num_inference_steps=1, sampler_shift=5.0)
++HEAD_ONLY = dict(freeze_trunk=True, trainable_heads=("final_layer",), train_time_in=False)
++
++
++def one_step_config(indexed, output, anchor_weight=0.0, fixed=True, **overrides):
++    policy = {**TINY_POLICY, **ONE_STEP, "train_timestep_fixed": fixed, "anchor_weight": anchor_weight}
++    return make_config(indexed, output, policy=policy, **overrides)
++
++
++def test_final_layer_only_mode_trains_just_the_action_output_head(indexed, tmp_path):
++    trainer = Trainer(
++        one_step_config(indexed, tmp_path / "out", steps=3, checkpoint_every=3, **HEAD_ONLY),
++        policy_factory=tiny_policy,
++    ).build()
++    head = f"dit.final_layer.{trainer.policy.modality}."
++    trainable = {n for n, p in trainer.policy.named_parameters() if p.requires_grad}
++    assert trainable and all(n.startswith(head) for n in trainable)
++    assert trainable == {n for n, _ in trainer.policy.named_parameters() if n.startswith(head)}
++    assert {n for ema in trainer.emas.values() for n in ema.names} == {clean_name(n) for n in trainable}
++    groups = trainer.optimizer.param_groups
++    assert trainer.group_kinds == ("heads",) and len(groups) == 1 and len(groups[0]["params"]) == len(trainable)
++    before = {n: p.detach().clone() for n, p in trainer.policy.named_parameters()}
++    trainer.train()
++    after = dict(trainer.policy.named_parameters())
++    assert all(torch.equal(before[n], after[n]) for n in before if n not in trainable)
++    assert any(not torch.equal(before[n], after[n]) for n in trainable)
++
++
++def test_default_head_set_keeps_both_kinds_and_time_embedding(indexed, tmp_path):
++    trainer = Trainer(make_config(indexed, tmp_path / "o", freeze_trunk=True), policy_factory=tiny_policy).build()
++    names = {n for n, p in trainer.policy.named_parameters() if p.requires_grad}
++    assert any(n.startswith("dit.emb_in.") for n in names) and any(n.startswith("dit.time_in.") for n in names)
++    with pytest.raises(ValueError, match="freeze_trunk"):
++        make_config(indexed, tmp_path / "o", train_time_in=False)
++    with pytest.raises(ValueError, match="subset"):
++        make_config(indexed, tmp_path / "o", freeze_trunk=True, trainable_heads=("final",))
++
++
++def test_anchor_is_zero_at_start_positive_after_the_head_moves_and_teacher_is_frozen(indexed, tmp_path):
++    trainer = Trainer(
++        one_step_config(indexed, tmp_path / "out", anchor_weight=1.0, steps=3, checkpoint_every=3, **HEAD_ONLY),
++        policy_factory=tiny_policy,
++    ).build()
++    policy = trainer.policy
++    teacher = policy._anchor.master
++    teacher_before = {n: p.detach().clone() for n, p in teacher.named_parameters()}
++    assert not any(p.requires_grad for p in teacher.parameters())
++    assert not any(id(p) == id(q) for p in teacher.parameters() for q in policy.parameters())
++    assert not any("anchor" in k or "master" in k for k in policy.state_dict())
++    trainer.train()
++    records = [json.loads(line) for line in (tmp_path / "out" / "metrics.jsonl").read_text().splitlines()]
++    anchors = [r["anchor_mse"] for r in records if "anchor_mse" in r]
++    assert anchors[0] == 0.0 and anchors[-1] > 0.0 and len(anchors) == 3
++    assert all(torch.equal(teacher_before[n], p) for n, p in teacher.named_parameters())
++
++
++def test_anchor_requires_the_action_head_as_the_only_trainable_set(indexed, tmp_path):
++    with pytest.raises(ValueError, match="only trainable"):
++        Trainer(
++            one_step_config(indexed, tmp_path / "a", anchor_weight=1.0, freeze_trunk=True), policy_factory=tiny_policy
++        ).build()
++    with pytest.raises(ValueError, match="only trainable"):
++        Trainer(one_step_config(indexed, tmp_path / "b", anchor_weight=1.0), policy_factory=tiny_policy).build()
++    with pytest.raises(ValueError, match="anchor_weight"):
++        Trainer(
++            one_step_config(indexed, tmp_path / "c", anchor_weight=-1.0, **HEAD_ONLY), policy_factory=tiny_policy
++        ).build()
++
++
++def _spy_dit_calls(trainer):
++    calls = []
++    original = trainer.policy.dit.forward
++
++    def spy(**kwargs):
++        calls.append({k: v.detach().clone() for k, v in kwargs.items() if isinstance(v, torch.Tensor)})
++        return original(**kwargs)
++
++    trainer.policy.dit.forward = spy
++    return calls
++
++
++def test_fixed_timestep_is_the_one_step_sampler_tick_and_refuses_other_step_counts(indexed, tmp_path):
++    from flux_action.inference.sampling import cosmos_unipc_schedule
++
++    trainer = Trainer(
++        one_step_config(indexed, tmp_path / "out", steps=2, checkpoint_every=2, **HEAD_ONLY),
++        policy_factory=tiny_policy,
++    ).build()
++    _, ticks = cosmos_unipc_schedule(1, 5.0)
++    tick = float(ticks[0]) / 1000.0
++    assert trainer.policy.config.one_step_timestep() == tick == 0.999
++    calls = _spy_dit_calls(trainer)
++    trainer.train()
++    assert calls
++    for call in calls:  # the value `_sample` passes to the DiT, unrounded, for the video and the action tokens
++        assert torch.all(call["x_video_timesteps"] == tick) and torch.all(call["x_action_timesteps"] == tick)
++        assert torch.all(call["x_video_cond_timesteps"] == 0) and torch.all(call["x_action_cond_timesteps"] == 0)
++    for name, fields in (
++        ("two", {**ONE_STEP, "num_inference_steps": 2}),
++        ("four", {**ONE_STEP, "num_inference_steps": 4}),
++        ("unset", {}),
++        ("euler", {**ONE_STEP, "sampler": "euler"}),
++    ):
++        with pytest.raises(ValueError, match="num_inference_steps=1"):
++            Trainer(
++                make_config(indexed, tmp_path / name, policy={**TINY_POLICY, **fields, "train_timestep_fixed": True}),
++                policy_factory=tiny_policy,
++            ).build()
++
++
++def test_fixed_timestep_input_is_pure_noise_like_the_sampler(indexed, tmp_path):
++    trainer = Trainer(
++        one_step_config(indexed, tmp_path / "out", steps=1, checkpoint_every=1, **HEAD_ONLY),
++        policy_factory=tiny_policy,
++    ).build()
++    calls = _spy_dit_calls(trainer)
++    trainer.train()
++    # the sampler starts from standard normal noise; x_t = t * noise + (1 - t) * x0 at t = 1 is that noise
++    x = calls[0]["x_action"].float()
++    assert abs(x.mean().item()) < 0.5 and 0.5 < x.std().item() < 1.5
++
++
++def test_defaults_keep_random_timesteps_no_anchor_and_the_old_groups(indexed, tmp_path):
++    trainer = Trainer(make_config(indexed, tmp_path / "o", steps=2, checkpoint_every=2), policy_factory=tiny_policy).build()
++    config = trainer.policy.config
++    assert config.train_timestep_fixed is False and config.anchor_weight == 0.0 and trainer.policy._anchor is None
++    assert len(trainer.optimizer.param_groups) == 2 and all(g["params"] for g in trainer.optimizer.param_groups)
++    calls = _spy_dit_calls(trainer)
++    trainer.train()
++    t = torch.cat([c["x_action_timesteps"][0] for c in calls])
++    assert t.unique().numel() > 1
++    records = [json.loads(line) for line in (tmp_path / "o" / "metrics.jsonl").read_text().splitlines()]
++    assert not any("anchor_mse" in r for r in records)
++
++
++def test_anchor_checkpoint_resume_and_ema_export_carry_no_teacher(indexed, tmp_path):
++    out = tmp_path / "out"
++    config = lambda steps: one_step_config(  # noqa: E731
++        indexed, out, anchor_weight=1.0, steps=steps, checkpoint_every=2, **HEAD_ONLY
++    )
++    Trainer(config(2), policy_factory=tiny_policy).run()
++    resumed = Trainer(config(4), policy_factory=tiny_policy)
++    assert resumed.run()["step"] == 4
++    # the teacher of the resumed run is the start-of-run head, not the checkpointed one
++    base = tiny_policy(resumed.policy.config)
++    start = dict(base.dit.final_layer[base.modality].named_parameters())
++    teacher = dict(resumed.policy._anchor.master.named_parameters())
++    live = dict(resumed.policy.dit.final_layer[resumed.policy.modality].named_parameters())
++    assert start.keys() == teacher.keys() == live.keys()
++    assert any(not torch.equal(teacher[n], live[n]) for n in teacher)
++    for step in (2, 4):
++        for path in (out / f"step-{step}").rglob("*.safetensors"):
++            from safetensors import safe_open
++
++            with safe_open(path, "pt") as f:
++                assert not any("anchor" in k or "master" in k or "teacher" in k for k in f.keys())
++    export = export_policy(out / "step-4", tmp_path / "export", profile="model")
++    assert export["step"] == 4
++    restored = FluxActionPolicy.from_pretrained(
++        tmp_path / "export", video_vae=FakeVideoVAE(), text_encoder=MockTextEncoder(32)
++    )
++    keys = set(restored.state_dict())
++    assert keys == set(resumed.policy.state_dict()) and restored._anchor is None
++    assert not any("anchor" in k or "teacher" in k for k in keys)

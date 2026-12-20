@@ -1,0 +1,21 @@
+name: Repository checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run pre-commit
+        run: |
+          python3 -m venv "$RUNNER_TEMP/checks"
+          "$RUNNER_TEMP/checks/bin/python" -m pip install pre-commit==4.5.1
+          "$RUNNER_TEMP/checks/bin/python" -m pre_commit run --all-files
+      - name: Recompute published comparisons
+        run: python3 eval/compare_versions.py --by-simulator

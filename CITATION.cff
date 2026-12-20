@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the write-up."
+title: "FLUX 3 Action for PhAIL"
+type: software
+authors:
+  - family-names: Rakhimov
+    given-names: Ruslan
+  - family-names: Bredis
+    given-names: George
+license: Apache-2.0
+repository-code: "https://github.com/rakhimovv/flux3-action-phail"
+url: "https://github.com/rakhimovv/flux3-action-phail"
+preferred-citation:
+  type: generic
+  title: "How Team T Finished 5th of 142 at the Physical AI Competition"
+  authors:
+    - family-names: Rakhimov
+      given-names: Ruslan
+    - family-names: Bredis
+      given-names: George
+  year: 2026
+  month: 12
+  publisher:
+    name: "Hugging Face blog"
+  url: "https://huggingface.co/blog/rusrakhimov/top-5-of-142-physical-ai-competition"
+  notes: "Code: https://github.com/rakhimovv/flux3-action-phail"
